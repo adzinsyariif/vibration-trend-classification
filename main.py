@@ -1,530 +1,160 @@
-"""Vibration trend classification and onset estimation.
-
-Reads one JSON line per .in file in MAKEFUN_INPUT_DIR (default /input):
-{"timestamps": [...], "values": [...]} with elapsed days and positive
-amplitudes. Writes one JSON line to the matching .out file in
-MAKEFUN_OUTPUT_DIR (default /output): {"label": ..., "onset_time": ...}.
-
-Method (all in log-amplitude space, medians throughout for robustness):
-  1. Split off low inactive floor readings when the value distribution is
-     clearly bimodal (a wide empty gap between a low cluster and the rest).
-  2. Mark isolated glitches (a reading far from both neighbours while the
-     neighbours agree with each other).
-  3. Apply insufficient-data rules A (fewer than 15 active readings,
-     glitches during active periods counted) and B (active span < 14 days,
-     active glitch timestamps kept).
-  4. Detect a confirmed change on equal-count bin medians by scanning
-     changepoints for three models: constant->constant (step),
-     constant->linear (sustained rise), constant->constant->constant with
-     recovery (spike). Confirmed changes need >=6 readings spanning
-     >=10 days before onset and >=7 readings spanning >=14 days at/after.
-  5. Refine the onset at reading level with the chosen model, then walk
-     back over any ramp readings that already depart from the baseline.
-  6. If no confirmed change exists, apply rule C: a clear departure only
-     at the very end with 2..5 elevated readings (glitches excluded) whose
-     tail span, measured on the full active timestamps, is under 7 days.
-     Restart transients (decaying tail), returns to an earlier high
-     regime and lone glitches do not trigger C.
-  7. Otherwise the series is no_change.
-
-Deterministic: no randomness, no clock, no network.
-"""
-
-import json
-import math
-import os
-import sys
-
-
-# ---------------------------------------------------------------- helpers
-
-def _median(xs):
-    s = sorted(xs)
-    n = len(s)
-    if n == 0:
-        return 0.0
-    mid = n // 2
-    if n % 2:
-        return s[mid]
-    return 0.5 * (s[mid - 1] + s[mid])
-
-
-def _mad_sigma(xs, med):
-    if not xs:
-        return 0.0
-    return 1.4826 * _median([abs(x - med) for x in xs])
-
-
-# ------------------------------------------------------- active / glitches
-
-def _active_indices(logs):
-    """Indices of active readings: drop a clearly separated low floor cluster.
-
-    Two candidate splits are tried: the widest empty gap in sorted log
-    values, and an absolute split at 0.2 (inactive floor readings in the
-    examples sit at a few hundredths). A split is accepted only when the
-    low cluster is genuinely low (median <= 0.15, or a huge gap with a
-    very large ratio), the high cluster median is at least 3.5x the low
-    one, and the high cluster holds at least 30% of the readings.
-    """
-    n = len(logs)
-    order = sorted(range(n), key=lambda i: logs[i])
-    sorted_logs = [logs[i] for i in order]
-
-    def evaluate(pos, gap):
-        """pos = last index of the low cluster in sorted order."""
-        if pos < 1 or pos >= n - 1:
-            return None
-        low = sorted_logs[:pos + 1]
-        high = sorted_logs[pos + 1:]
-        med_low = math.exp(_median(low))
-        med_high = math.exp(_median(high))
-        if med_low <= 0:
-            return None
-        ratio = med_high / med_low
-        high_frac = len(high) / n
-        if high_frac < 0.3:
-            return None
-        if med_low <= 0.15 and ratio >= 3.5 and gap >= 0.35:
-            return pos
-        if gap >= 1.5 and ratio >= 15.0:
-            return pos
-        return None
-
-    best_gap = 0.0
-    best_pos = -1
-    for j in range(n - 1):
-        gap = sorted_logs[j + 1] - sorted_logs[j]
-        if gap > best_gap:
-            best_gap = gap
-            best_pos = j
-    chosen = evaluate(best_pos, best_gap) if best_pos >= 0 else None
-    if chosen is None:
-        # Absolute split at 0.2: low cluster = values <= 0.2.
-        pos = -1
-        for j, lv in enumerate(sorted_logs):
-            if lv <= math.log(0.2):
-                pos = j
-            else:
-                break
-        if 0 <= pos < n - 1:
-            gap = sorted_logs[pos + 1] - sorted_logs[pos]
-            chosen = evaluate(pos, gap)
-    if chosen is None:
-        return list(range(n))
-    keep = set(order[chosen + 1:])
-    return [i for i in range(n) if i in keep]
-
-
-def _glitch_positions(ay):
-    """Positions of isolated glitches within the active log series."""
-    out = set()
-    for j in range(1, len(ay) - 1):
-        if (abs(ay[j] - ay[j - 1]) > 0.7 and abs(ay[j] - ay[j + 1]) > 0.7
-                and abs(ay[j - 1] - ay[j + 1]) < 0.35):
-            out.add(j)
-    return out
-
-
-# ------------------------------------------------------------ binning / LS
-
-class _Bins:
-    """Equal-count bins of the shape series with prefix sums for LS fits."""
-
-    def __init__(self, st, sy):
-        m = len(st)
-        nb = min(100, max(12, m // 3)) if m >= 36 else m
-        size = (m + nb - 1) // nb
-        self.t = []      # median time
-        self.y = []      # median log value
-        self.w = []      # reading count
-        self.first = []  # first reading index
-        self.last = []   # last reading index
-        for start in range(0, m, size):
-            end = min(m, start + size)
-            self.t.append(_median(st[start:end]))
-            self.y.append(_median(sy[start:end]))
-            self.w.append(end - start)
-            self.first.append(start)
-            self.last.append(end - 1)
-        self.n = len(self.t)
-        # prefix sums: W, WY, WY2, WT, WT2, WTY
-        self.p = [[0.0] * (self.n + 1) for _ in range(6)]
-        for i in range(self.n):
-            w = float(self.w[i])
-            t = self.t[i]
-            y = self.y[i]
-            vals = (w, w * y, w * y * y, w * t, w * t * t, w * t * y)
-            for k in range(6):
-                self.p[k][i + 1] = self.p[k][i] + vals[k]
-
-    def _seg(self, a, b):
-        return [self.p[k][b] - self.p[k][a] for k in range(6)]
-
-    def sse_const(self, a, b):
-        w, wy, wy2, _wt, _wt2, _wty = self._seg(a, b)
-        if w <= 0:
-            return 0.0
-        return max(0.0, wy2 - wy * wy / w)
-
-    def mean(self, a, b):
-        w, wy = self.p[0][b] - self.p[0][a], self.p[1][b] - self.p[1][a]
-        return wy / w if w > 0 else 0.0
-
-    def sse_linear(self, a, b):
-        w, wy, wy2, wt, wt2, wty = self._seg(a, b)
-        if w <= 0:
-            return 0.0, 0.0, 0.0
-        denom = w * wt2 - wt * wt
-        if denom <= 1e-12:
-            return max(0.0, wy2 - wy * wy / w), wy / w, 0.0
-        slope = (w * wty - wt * wy) / denom
-        inter = (wy - slope * wt) / w
-        return max(0.0, wy2 - inter * wy - slope * wty), inter, slope
-
-    def level(self, a, b):
-        """Robust level of bins [a, b): median of bin medians."""
-        return _median(self.y[a:b]) if b > a else 0.0
-
-
-# ---------------------------------------------------------- change search
-
-def _detect_change(st, sy):
-    """Return (label, approx_onset_time, baseline_log, delta_log) or None."""
-    m = len(st)
-    if m < 13 or st[-1] - st[0] < 24.0:
-        return None
-    bins = _Bins(st, sy)
-    nb = bins.n
-    if nb < 6:
-        return None
-    diffs = [abs(bins.y[i + 1] - bins.y[i]) for i in range(nb - 1)]
-    sigma_b = 1.4826 * _median(diffs) / math.sqrt(2.0) if diffs else 0.0
-    theta = max(0.14, 2.5 * sigma_b)
-    sse0 = bins.sse_const(0, nb)
-
-    def pre_ok(s):
-        cnt = bins.p[0][s]
-        span = st[bins.last[s - 1]] - st[0]
-        return cnt >= 6 and span >= 10.0
-
-    def post_ok(s):
-        cnt = bins.p[0][nb] - bins.p[0][s]
-        span = st[-1] - st[bins.first[s]]
-        return cnt >= 7 and span >= 14.0
-
-    best_step = None   # (sse, s)
-    best_rise = None   # (sse, s, inter, slope)
-    for s in range(1, nb):
-        if not (pre_ok(s) and post_ok(s)):
-            continue
-        sse_s = bins.sse_const(0, s) + bins.sse_const(s, nb)
-        if best_step is None or sse_s < best_step[0]:
-            best_step = (sse_s, s)
-        lin = bins.sse_linear(s, nb)
-        sse_r = bins.sse_const(0, s) + lin[0]
-        if best_rise is None or sse_r < best_rise[0]:
-            best_rise = (sse_r, s, lin[1], lin[2])
-
-    best_spike = None  # (sse, s1, s2)
-    for s1 in range(1, nb):
-        if not pre_ok(s1):
-            continue
-        for s2 in range(s1 + 1, nb):
-            mid_cnt = bins.p[0][s2] - bins.p[0][s1]
-            mid_span = st[bins.last[s2 - 1]] - st[bins.first[s1]]
-            post_cnt = bins.p[0][nb] - bins.p[0][s2]
-            tail_cnt = bins.p[0][nb] - bins.p[0][s1]
-            tail_span = st[-1] - st[bins.first[s1]]
-            if mid_cnt < 3 or mid_span < 2.0 or post_cnt < 3:
-                continue
-            if tail_cnt < 7 or tail_span < 14.0:
-                continue
-            sse = (bins.sse_const(0, s1) + bins.sse_const(s1, s2)
-                   + bins.sse_const(s2, nb))
-            if best_spike is None or sse < best_spike[0]:
-                best_spike = (sse, s1, s2)
-
-    # Evaluate spike first: it needs elevation plus recovery.
-    if best_spike is not None:
-        sse_sp, s1, s2 = best_spike
-        e = bins.level(0, s1)
-        mid = bins.level(s1, s2)
-        late = bins.level(s2, nb)
-        dspike = mid - e
-        if (dspike > theta and (late - e) < 0.5 * dspike
-                and sse_sp < 0.92 * sse0):
-            others = [x[0] for x in (best_step, best_rise) if x is not None]
-            if not others or sse_sp <= 1.05 * min(others):
-                # A brief decaying elevation right after a long gap is a
-                # restart transient, not a genuine spike. A transient
-                # starts at its peak and decays; a genuine spike rises
-                # to its peak first.
-                gaps = [st[i + 1] - st[i] for i in range(m - 1)]
-                med_gap = _median(gaps) if gaps else 0.0
-                first_mid = bins.first[s1]
-                last_mid = bins.last[s2 - 1]
-                gap_before = (st[first_mid] - st[first_mid - 1]
-                              if first_mid > 0 else 0.0)
-                mid_span = st[last_mid] - st[first_mid]
-                mid_vals = sy[first_mid:last_mid + 1]
-                starts_at_peak = sy[first_mid] >= max(mid_vals) - 0.1
-                decaying = (_median(mid_vals[-2:])
-                            < _median(mid_vals[:2]) - 0.2)
-                transient = (gap_before > max(4.0, 4.0 * med_gap)
-                             and starts_at_peak and decaying
-                             and mid_span < 7.0)
-                if not transient:
-                    approx = 0.5 * (st[bins.last[s1 - 1]] + st[first_mid])
-                    return ("spike_recovery", approx, e, dspike)
-
-    # Step vs sustained rise.
-    step_ok = False
-    rise_ok = False
-    d_step = 0.0
-    e_step = 0.0
-    if best_step is not None:
-        e_step = bins.level(0, best_step[1])
-        d_step = bins.level(best_step[1], nb) - e_step
-        step_ok = d_step > theta and best_step[0] < 0.92 * sse0
-    d_rise = 0.0
-    e_rise = 0.0
-    rise_amt = 0.0
-    if best_rise is not None:
-        _sse, s, inter, slope = best_rise
-        e_rise = bins.level(0, s)
-        late_level = bins.level(max(s, nb - 3), nb)
-        early_post = bins.level(s, min(nb, s + 3))
-        d_rise = late_level - e_rise
-        rise_amt = late_level - early_post
-        rise_ok = (slope > 0 and d_rise > theta
-                   and rise_amt > max(0.14, 0.30 * d_rise)
-                   and best_rise[0] < 0.92 * sse0)
-    if rise_ok and (not step_ok or best_rise[0] < 0.99 * best_step[0]):
-        s = best_rise[1]
-        approx = 0.5 * (st[bins.last[s - 1]] + st[bins.first[s]])
-        return ("sustained_rise", approx, e_rise, d_rise)
-    if step_ok:
-        s = best_step[1]
-        approx = 0.5 * (st[bins.last[s - 1]] + st[bins.first[s]])
-        return ("step_stable", approx, e_step, d_step)
-    if rise_ok:
-        s = best_rise[1]
-        approx = 0.5 * (st[bins.last[s - 1]] + st[bins.first[s]])
-        return ("sustained_rise", approx, e_rise, d_rise)
-    return None
-
-
-def _refine_onset(st, sy, approx, label, base_log, delta_log):
-    """Reading-level onset: first sustained exit from the baseline band.
-
-    The baseline level and its robust spread come from the readings before
-    the approximate onset. A forward rolling median (5 readings) must leave
-    the band baseline + max(0.15, 1.5*sigma) and stay out (to the end for a
-    step/rise, for several windows for a spike). The estimate then walks
-    back over readings that already sit above a lower departure threshold,
-    which recovers the start of a ramp or a gradual rise. This is robust
-    to pre-onset cycles, whose rolling medians stay inside the band, and
-    to the convexity that biases a least-squares changepoint early.
-    """
-    m = len(st)
-    pre = [y for t, y in zip(st, sy) if t < approx]
-    if len(pre) >= 6:
-        e = _median(pre)
-        sig = _mad_sigma(pre, e)
-    else:
-        e = base_log
-        sig = 0.1
-    band = e + max(0.15, 1.5 * sig)
-    if delta_log > 0:
-        band = min(band, e + 0.6 * delta_log)
-    win = 5
-    roll = []
-    for i in range(m):
-        seg = [sy[j] for j in range(i, min(m, i + win))
-               if st[j] - st[i] <= 10.0]
-        roll.append(_median(seg) if seg else sy[-1])
-    lo_t = approx - 20.0
-    hi_t = approx + 30.0
-    found = None
-    for i in range(m):
-        if st[i] < lo_t or st[i] > hi_t:
-            continue
-        if roll[i] <= band:
-            continue
-        if label == "spike_recovery":
-            sustained = all(roll[j] > band
-                            for j in range(i, min(m, i + 3)))
-        else:
-            rest = roll[i:]
-            above = sum(1 for r in rest if r > band)
-            sustained = (above >= 0.9 * len(rest)
-                         and all(r > band for r in rest[-3:]))
-        if sustained:
-            found = i
-            break
-    if found is None:
-        return approx
-    k = found
-    if label == "step_stable":
-        # Walk back over a ramp: readings whose backward rolling median
-        # already sits above a lower departure threshold.
-        low_thresh = e + max(0.10, 1.2 * sig)
-        steps = 0
-        while k > 1 and steps < 12 and st[found] - st[k - 1] <= 8.0:
-            back = _median(sy[max(0, k - 5):k])
-            if back <= low_thresh:
-                break
-            k -= 1
-            steps += 1
-    elif label == "sustained_rise":
-        # Walk back only while a smoothed backward median (9 readings)
-        # strictly increases toward the band exit (a genuine gradual
-        # departure, not a pre-onset cycle plateau) and stays above a
-        # low threshold.
-        low_thresh = e + max(0.05, 0.6 * sig)
-
-        def back_roll(i):
-            return _median(sy[max(0, i - 8):i + 1])
-
-        steps = 0
-        while (k > 1 and steps < 20 and st[found] - st[k - 1] <= 12.0
-               and back_roll(k - 1) > low_thresh
-               and back_roll(k - 1) < back_roll(k) - 0.01):
-            k -= 1
-            steps += 1
-    if k <= 0:
-        return st[0]
-    onset = 0.5 * (st[k - 1] + st[k])
-    if label == "sustained_rise":
-        # For a slow rise the band exit lags the true departure. Fit the
-        # post-exit log-linear trend and intersect it with the baseline,
-        # moving the onset earlier by at most 4 days. Steep rises exit
-        # the band promptly, so they are left alone.
-        ft = st[found]
-        xs = [t for t in st if ft <= t <= ft + 25.0]
-        ys = [y for t, y in zip(st, sy) if ft <= t <= ft + 25.0]
-        if len(xs) >= 5 and xs[-1] - xs[0] >= 10.0:
-            mx = sum(xs) / len(xs)
-            my = sum(ys) / len(ys)
-            denom = sum((x - mx) ** 2 for x in xs)
-            if denom > 0:
-                slope = sum((x - mx) * (y - my)
-                            for x, y in zip(xs, ys)) / denom
-                if 0.003 < slope <= 0.03:
-                    inter = my - slope * mx
-                    t_cross = (e - inter) / slope
-                    if ft - 10.0 <= t_cross < onset:
-                        onset = max(t_cross, onset - 4.0)
-    return onset
-
-
-# ------------------------------------------------------------------ rule C
-
-def _rule_c(at, st, sy):
-    """True when rule C (insufficient data) applies. at = full active times."""
-    m = len(st)
-    if m < 20:
-        return False
-    base_vals = sy[:-8] if m > 16 else sy[: m // 2]
-    e = _median(base_vals)
-    sig = _mad_sigma(base_vals, e)
-    delta = max(0.3, 4.0 * sig)
-    k = 0
-    for j in range(m - 1, -1, -1):
-        if sy[j] > e + delta:
-            k += 1
-        else:
-            break
-    if k < 2 or k > 5:
-        return False
-    first_elev_t = st[m - k]
-    pre_ts = [t for t in at if t < first_elev_t]
-    if not pre_ts:
-        return False
-    t_pre = pre_ts[-1]
-    if at[-1] - 0.5 * (t_pre + first_elev_t) >= 7.0:
-        return False
-    suffix = sy[m - k:]
-    elev_med = _median(suffix)
-    earlier = sy[: m - k]
-    # Return to an earlier high regime does not trigger C.
-    for j in range(len(earlier) - 2):
-        if _median(earlier[j:j + 3]) >= elev_med - 0.15:
-            return False
-    # A decaying tail is a restart transient, not a departure.
-    if suffix[-1] < suffix[0] - 0.2 and suffix[-1] <= e + 1.2 * delta:
-        return False
-    return True
-
-
-# ---------------------------------------------------------------- classify
-
-def classify(ts, vs):
-    n = len(ts)
-    if n == 0 or len(vs) != n:
-        return "insufficient_data", None
-    logs = [math.log(v) if v > 0 else -30.0 for v in vs]
-    idx = _active_indices(logs)
-    at = [ts[i] for i in idx]
-    ay = [logs[i] for i in idx]
-    if len(at) < 15:  # rule A (active glitches are still in at/ay here)
-        return "insufficient_data", None
-    if at[-1] - at[0] < 14.0:  # rule B
-        return "insufficient_data", None
-    glitches = _glitch_positions(ay)
-    st = [t for j, t in enumerate(at) if j not in glitches]
-    sy = [y for j, y in enumerate(ay) if j not in glitches]
-    if len(st) < 13:
-        st, sy = at, ay
-    change = _detect_change(st, sy)
-    if change is not None:
-        label, approx, base_log, delta_log = change
-        onset = _refine_onset(st, sy, approx, label, base_log, delta_log)
-        onset = min(max(onset, ts[0]), ts[-1])
-        # A confirmed change needs >=6 readings spanning >=10 days before
-        # onset and >=7 readings spanning >=14 days at/after it (small
-        # tolerances for estimation error). A tail-only departure that
-        # fails this is not confirmed; rule C below may still apply.
-        pre_t = [t for t in st if t < onset]
-        post_t = [t for t in st if t >= onset]
-        confirmed = (
-            len(pre_t) >= 6 and (not pre_t or pre_t[-1] - pre_t[0] >= 9.0)
-            and len(post_t) >= 7
-            and (not post_t or post_t[-1] - post_t[0] >= 12.0))
-        if confirmed:
-            return label, round(onset, 6)
-    if _rule_c(at, st, sy):
-        return "insufficient_data", None
-    return "no_change", None
-
-
+import json,math,os,sys
+def M(x):
+ s=sorted(x);n=len(s)
+ return 0. if n==0 else s[n//2] if n%2 else .5*(s[n//2-1]+s[n//2])
+def SG(x,m):return 1.4826*M([abs(v-m)for v in x])if x else 0.
+def act(L):
+ n=len(L);o=sorted(range(n),key=lambda i:L[i]);S=[L[i]for i in o]
+ def ev(p,g):
+  if p<1 or p>=n-1:return None
+  lo,hi=S[:p+1],S[p+1:];a,b=math.exp(M(lo)),math.exp(M(hi))
+  if a<=0 or len(hi)/n<.3:return None
+  r=b/a
+  return p if(a<=.15 and r>=3.5 and g>=.35)or(g>=1.5 and r>=15)else None
+ gp=[S[j+1]-S[j]for j in range(n-1)];bp=max(range(n-1),key=lambda j:gp[j])if n>1 else-1
+ c=ev(bp,gp[bp])if bp>=0 else None
+ if c is None:
+  p=-1
+  for j,v in enumerate(S):
+   if v<=math.log(.2):p=j
+   else:break
+  if 0<=p<n-1:c=ev(p,S[p+1]-S[p])
+ if c is None:return list(range(n))
+ k=set(o[c+1:]);return[i for i in range(n)if i in k]
+def glt(y):return{j for j in range(1,len(y)-1)if abs(y[j]-y[j-1])>.7 and abs(y[j]-y[j+1])>.7 and abs(y[j-1]-y[j+1])<.35}
+class B:
+ def __init__(s,T,Y):
+  m=len(T);nb=min(100,max(12,m//3))if m>=36 else m;z=(m+nb-1)//nb
+  s.t=[];s.y=[];s.w=[];s.f=[];s.l=[]
+  for a in range(0,m,z):
+   b=min(m,a+z);s.t.append(M(T[a:b]));s.y.append(M(Y[a:b]));s.w.append(b-a);s.f.append(a);s.l.append(b-1)
+  s.n=len(s.t);s.p=[[0.]*(s.n+1)for _ in range(6)]
+  for i in range(s.n):
+   w=float(s.w[i]);t,y=s.t[i],s.y[i];v=(w,w*y,w*y*y,w*t,w*t*t,w*t*y)
+   for k in range(6):s.p[k][i+1]=s.p[k][i]+v[k]
+ def sg(s,a,b):return[s.p[k][b]-s.p[k][a]for k in range(6)]
+ def sc(s,a,b):
+  w,wy,wy2,_,_,_=s.sg(a,b);return max(0.,wy2-wy*wy/w)if w>0 else 0.
+ def sl(s,a,b):
+  w,wy,wy2,wt,wt2,wty=s.sg(a,b)
+  if w<=0:return 0.,0.,0.
+  d=w*wt2-wt*wt
+  if d<=1e-12:return max(0.,wy2-wy*wy/w),wy/w,0.
+  q=(w*wty-wt*wy)/d;r=(wy-q*wt)/w;return max(0.,wy2-r*wy-q*wty),r,q
+ def lv(s,a,b):return M(s.y[a:b])if b>a else 0.
+def det(T,Y):
+ m=len(T)
+ if m<13 or T[-1]-T[0]<24:return None
+ b=B(T,Y);nb=b.n
+ if nb<6:return None
+ df=[abs(b.y[i+1]-b.y[i])for i in range(nb-1)];sb=1.4826*M(df)/math.sqrt(2)if df else 0.;th=max(.14,2.5*sb);s0=b.sc(0,nb)
+ pre=lambda s:b.p[0][s]>=6 and T[b.l[s-1]]-T[0]>=10
+ post=lambda s:b.p[0][nb]-b.p[0][s]>=7 and T[-1]-T[b.f[s]]>=14
+ bs=br=None
+ for s in range(1,nb):
+  if not(pre(s)and post(s)):continue
+  e=b.sc(0,s)+b.sc(s,nb)
+  if bs is None or e<bs[0]:bs=(e,s)
+  q=b.sl(s,nb);e=b.sc(0,s)+q[0]
+  if br is None or e<br[0]:br=(e,s,q[1],q[2])
+ bk=None
+ for s1 in range(1,nb):
+  if not pre(s1):continue
+  for s2 in range(s1+1,nb):
+   if b.p[0][s2]-b.p[0][s1]<3 or T[b.l[s2-1]]-T[b.f[s1]]<2 or b.p[0][nb]-b.p[0][s2]<3:continue
+   if b.p[0][nb]-b.p[0][s1]<7 or T[-1]-T[b.f[s1]]<14:continue
+   e=b.sc(0,s1)+b.sc(s1,s2)+b.sc(s2,nb)
+   if bk is None or e<bk[0]:bk=(e,s1,s2)
+ if bk:
+  e,s1,s2=bk;E=b.lv(0,s1);mid=b.lv(s1,s2);late=b.lv(s2,nb);d=mid-E
+  if d>th and late-E<.5*d and e<.92*s0:
+   ot=[x[0]for x in(bs,br)if x]
+   if not ot or e<=1.05*min(ot):
+    gp=[T[i+1]-T[i]for i in range(m-1)];mg=M(gp)if gp else 0.;fm=b.f[s1];lm=b.l[s2-1];gb=T[fm]-T[fm-1]if fm>0 else 0.;ms=T[lm]-T[fm];mv=Y[fm:lm+1]
+    tr=gb>max(4.,4*mg)and Y[fm]>=max(mv)-.1 and M(mv[-2:])<M(mv[:2])-.2 and ms<7
+    if not tr:return"spike_recovery",.5*(T[b.l[s1-1]]+T[fm]),E,d
+ so=ro=False;ds=dr=ra=es=er=0.
+ if bs:es=b.lv(0,bs[1]);ds=b.lv(bs[1],nb)-es;so=ds>th and bs[0]<.92*s0
+ if br:
+  _,s,_,q=br;er=b.lv(0,s);ll=b.lv(max(s,nb-3),nb);ep=b.lv(s,min(nb,s+3));dr=ll-er;ra=ll-ep;ro=q>0 and dr>th and ra>max(.14,.3*dr)and br[0]<.92*s0
+ if ro and(not so or br[0]<.99*bs[0]):s=br[1];return"sustained_rise",.5*(T[b.l[s-1]]+T[b.f[s]]),er,dr
+ if so:s=bs[1];return"step_stable",.5*(T[b.l[s-1]]+T[b.f[s]]),es,ds
+ if ro:s=br[1];return"sustained_rise",.5*(T[b.l[s-1]]+T[b.f[s]]),er,dr
+ return None
+def ref(T,Y,ap,lab,bl,dl):
+ m=len(T);pre=[y for t,y in zip(T,Y)if t<ap]
+ if len(pre)>=6:E=M(pre);sg=SG(pre,E)
+ else:E,sg=bl,.1
+ band=E+max(.15,1.5*sg)
+ if dl>0:band=min(band,E+.6*dl)
+ R=[]
+ for i in range(m):
+  seg=[Y[j]for j in range(i,min(m,i+5))if T[j]-T[i]<=10];R.append(M(seg)if seg else Y[-1])
+ f=None
+ for i in range(m):
+  if T[i]<ap-20 or T[i]>ap+30 or R[i]<=band:continue
+  ok=all(R[j]>band for j in range(i,min(m,i+3)))if lab=="spike_recovery"else(sum(1 for r in R[i:]if r>band)>=.9*len(R[i:])and all(r>band for r in R[-3:]))
+  if ok:f=i;break
+ if f is None:return ap
+ k=f
+ if lab=="step_stable":
+  lt=E+max(.1,1.2*sg);c=0
+  while k>1 and c<12 and T[f]-T[k-1]<=8:
+   if M(Y[max(0,k-5):k])<=lt:break
+   k-=1;c+=1
+ elif lab=="sustained_rise":
+  lt=E+max(.05,.6*sg);bk=lambda i:M(Y[max(0,i-8):i+1]);c=0
+  while k>1 and c<20 and T[f]-T[k-1]<=12 and bk(k-1)>lt and bk(k-1)<bk(k)-.01:k-=1;c+=1
+ if k<=0:return T[0]
+ on=.5*(T[k-1]+T[k])
+ if lab=="sustained_rise":
+  ft=T[f];xs=[t for t in T if ft<=t<=ft+25];ys=[y for t,y in zip(T,Y)if ft<=t<=ft+25]
+  if len(xs)>=5 and xs[-1]-xs[0]>=10:
+   mx=sum(xs)/len(xs);my=sum(ys)/len(ys);dn=sum((x-mx)**2 for x in xs)
+   if dn>0:
+    q=sum((x-mx)*(y-my)for x,y in zip(xs,ys))/dn
+    if .003<q<=.03:
+     tc=(E-(my-q*mx))/q
+     if ft-10<=tc<on:on=max(tc,on-4)
+ return on
+def rc(AT,T,Y):
+ m=len(T)
+ if m<20:return False
+ bv=Y[:-8]if m>16 else Y[:m//2];E=M(bv);sg=SG(bv,E);dl=max(.3,4*sg);k=0
+ for j in range(m-1,-1,-1):
+  if Y[j]>E+dl:k+=1
+  else:break
+ if k<2 or k>5:return False
+ ft=T[m-k];pt=[t for t in AT if t<ft]
+ if not pt or AT[-1]-.5*(pt[-1]+ft)>=7:return False
+ suf=Y[m-k:];em=M(suf);ea=Y[:m-k]
+ for j in range(len(ea)-2):
+  if M(ea[j:j+3])>=em-.15:return False
+ return not(suf[-1]<suf[0]-.2 and suf[-1]<=E+1.2*dl)
+def cls(ts,vs):
+ n=len(ts)
+ if n==0 or len(vs)!=n:return"insufficient_data",None
+ L=[math.log(v)if v>0 else-30. for v in vs];ix=act(L);AT=[ts[i]for i in ix];AY=[L[i]for i in ix]
+ if len(AT)<15 or AT[-1]-AT[0]<14:return"insufficient_data",None
+ G=glt(AY);T=[t for j,t in enumerate(AT)if j not in G];Y=[y for j,y in enumerate(AY)if j not in G]
+ if len(T)<13:T,Y=AT,AY
+ ch=det(T,Y)
+ if ch:
+  lab,ap,bl,dl=ch;on=min(max(ref(T,Y,ap,lab,bl,dl),ts[0]),ts[-1]);pt=[t for t in T if t<on];qt=[t for t in T if t>=on]
+  if len(pt)>=6 and(not pt or pt[-1]-pt[0]>=9)and len(qt)>=7 and(not qt or qt[-1]-qt[0]>=12):return lab,round(on,6)
+ if rc(AT,T,Y):return"insufficient_data",None
+ return"no_change",None
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    try:
-        names = sorted(os.listdir(in_dir))
-    except OSError:
-        return 0
-    os.makedirs(out_dir, exist_ok=True)
-    for name in names:
-        if not name.endswith(".in"):
-            continue
-        path = os.path.join(in_dir, name)
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.loads(fh.read())
-            ts = [float(x) for x in data["timestamps"]]
-            vs = [float(x) for x in data["values"]]
-            label, onset = classify(ts, vs)
-        except Exception:
-            label, onset = "insufficient_data", None
-        out = {"label": label, "onset_time": onset}
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(out) + "\n")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+ d=os.environ.get("MAKEFUN_INPUT_DIR","/input");o=os.environ.get("MAKEFUN_OUTPUT_DIR","/output")
+ try:names=sorted(os.listdir(d))
+ except OSError:return 0
+ os.makedirs(o,exist_ok=True)
+ for nm in names:
+  if not nm.endswith(".in"):continue
+  try:
+   with open(os.path.join(d,nm),encoding="utf-8")as fh:D=json.loads(fh.read())
+   lab,on=cls([float(x)for x in D["timestamps"]],[float(x)for x in D["values"]])
+  except Exception:lab,on="insufficient_data",None
+  with open(os.path.join(o,nm[:-3]+".out"),"w",encoding="utf-8")as fh:fh.write(json.dumps({"label":lab,"onset_time":on})+"\n")
+ return 0
+if __name__=="__main__":sys.exit(main())
